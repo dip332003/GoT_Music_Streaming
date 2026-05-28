@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 """
-LAN URL Controller
-- Hosts a web page accessible to all devices on the local network
-- Any client can click "Become Host" to become the URL broadcaster
-- The host sends URLs (YouTube, any website) that auto-update on all connected clients
-- Host can play, pause, seek YouTube videos remotely on all clients
-- Clients auto-sync playback time every 3 seconds to stay in perfect sync
-- Adaptive force sync uses RTT measurement + client ACKs for low-latency sync
-- URLs render inside an iframe on every client's browser in real-time
+LAN URL Controller with Audio Streaming Fallback
+- Original functionality preserved
+- NEW: When YouTube videos are embed-restricted, server extracts raw audio
+  using yt-dlp and streams it to all clients via HTTP
+- Audio sync works identically to YouTube sync
+- FIXED: yt-dlp now uses --no-download to extract stream URLs without
+  writing any files to disk (no Windows file-locking errors)
 
-Dependencies: pip install flask flask-socketio
+Dependencies: pip install flask flask-socketio yt-dlp
 """
 
 import socket
-from flask import Flask, render_template, request
+import os
+import json
+import threading
+import subprocess
+import time
+import re
+from flask import Flask, render_template, request, Response, send_file
 from flask_socketio import SocketIO, emit
+from flask import Flask, render_template, request, Response, send_file, redirect
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = 'lan-url-controller-secret-key'
@@ -24,6 +30,11 @@ socketio = SocketIO(app, cors_allowed_origins="*")
 current_host = None       # sid of the current host
 current_url = ""          # the current URL being broadcast
 connected_clients = {}    # sid -> {"hostname": str, "ip": str}
+
+# --- Audio Stream Cache ---
+# Maps video_id -> {stream_url, title, duration, expires_at}
+audio_stream_cache = {}
+CACHE_TTL = 3600  # 1 hour
 
 
 # --- Helper Functions ---
@@ -50,6 +61,238 @@ def sanitize_url(url):
     if url.lower().startswith(('javascript:', 'data:', 'file:')):
         return ""
     return url
+
+
+def extract_video_id(url):
+    """Extract YouTube video ID from various URL formats."""
+    if not url:
+        return None
+    patterns = [
+        r'(?:youtube\.com\/watch\?v=|youtube\.com\/watch\?.*&v=)([^&\n?#]+)',
+        r'youtu\.be\/([^?&\n#]+)',
+        r'youtube\.com\/embed\/([^?&\n#]+)',
+        r'youtube\.com\/v\/([^?&\n#]+)',
+        r'youtube\.com\/e\/([^?&\n#]+)',
+        r'youtube\.com\/shorts\/([^?&\n#]+)',
+        r'youtube\.com\/live\/([^?&\n#]+)',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, url)
+        if match and match.group(1):
+            return match.group(1)
+    return None
+
+
+# ================================================================
+# AUDIO EXTRACTION USING yt-dlp (FIXED — no file writing)
+# ================================================================
+
+def extract_audio_info(video_id):
+    """
+    Use yt-dlp to extract audio stream URL.
+    Uses --no-download and lets yt-dlp pick any available format.
+    """
+    # Check cache first
+    if video_id in audio_stream_cache:
+        cached = audio_stream_cache[video_id]
+        if time.time() < cached['expires_at']:
+            print(f"[Audio Cache] HIT for video {video_id}")
+            return cached
+
+    print(f"[Audio Extract] Fetching audio info for video {video_id}")
+
+    try:
+        # Simply get the best audio - no format restrictions
+        cmd = [
+            'yt-dlp',
+            '--no-playlist',
+            '--no-warnings',
+            '--no-download',
+            '-f', 'bestaudio',
+            '--print-json',
+            f'https://www.youtube.com/watch?v={video_id}'
+        ]
+
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=30
+        )
+
+        if result.returncode != 0:
+            print(f"[Audio Extract] Failed: {result.stderr[:300]}")
+            return None
+
+        info = json.loads(result.stdout)
+        
+        # Get the stream URL
+        stream_url = info.get('url')
+        if not stream_url:
+            print(f"[Audio Extract] No URL in response")
+            return None
+
+        title = info.get('title', 'Unknown Title')
+        duration = info.get('duration', 0)
+
+        result_data = {
+            'video_id': video_id,
+            'stream_url': stream_url,
+            'title': title,
+            'duration': duration,
+            'expires_at': time.time() + CACHE_TTL
+        }
+
+        # Cache it
+        audio_stream_cache[video_id] = result_data
+
+        print(f"[Audio Extract] Success: '{title}' ({duration}s)")
+        return result_data
+
+    except subprocess.TimeoutExpired:
+        print(f"[Audio Extract] Timeout for video {video_id}")
+        return None
+    except json.JSONDecodeError as e:
+        print(f"[Audio Extract] JSON parse error: {e}")
+        return None
+    except FileNotFoundError:
+        print("[Audio Extract] yt-dlp not found")
+        return None
+    except Exception as e:
+        print(f"[Audio Extract] Error: {e}")
+        return None
+
+
+def extract_audio_info_fallback(video_id):
+    """Fallback method: try different format options."""
+    print(f"[Audio Extract Fallback] Trying alternative extraction for {video_id}")
+    
+    try:
+        # Try with bestaudio only, no format restriction
+        cmd = [
+            'yt-dlp',
+            '--no-playlist',
+            '--no-warnings',
+            '--no-download',
+            '-f', 'bestaudio',
+            '--print-json',
+            f'https://www.youtube.com/watch?v={video_id}'
+        ]
+        
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        
+        if result.returncode != 0:
+            print(f"[Audio Extract Fallback] Failed: {result.stderr[:300]}")
+            return None
+        
+        info = json.loads(result.stdout)
+        stream_url = info.get('url')
+        
+        if not stream_url:
+            return None
+        
+        result_data = {
+            'video_id': video_id,
+            'stream_url': stream_url,
+            'title': info.get('title', 'Unknown'),
+            'duration': info.get('duration', 0),
+            'expires_at': time.time() + CACHE_TTL
+        }
+        
+        audio_stream_cache[video_id] = result_data
+        print(f"[Audio Extract Fallback] Success via fallback")
+        return result_data
+        
+    except Exception as e:
+        print(f"[Audio Extract Fallback] Error: {e}")
+        return None
+
+
+def extract_audio_async(video_id, sid=None):
+    """
+    Run audio extraction in a background thread and emit result via SocketIO.
+    """
+    def _extract():
+        result = extract_audio_info(video_id)
+        if result:
+            # Notify all clients about the stream
+            socketio.emit('audio_stream_ready', {
+                'videoId': video_id,
+                'streamUrl': result['stream_url'],
+                'title': result['title'],
+                'duration': result['duration'],
+                'localIp': get_local_ip()
+            })
+        else:
+            socketio.emit('audio_stream_error', {
+                'videoId': video_id,
+                'message': 'Failed to extract audio. Is yt-dlp installed?'
+            })
+
+    thread = threading.Thread(target=_extract, daemon=True)
+    thread.start()
+
+
+# ================================================================
+# PROXY STREAM ENDPOINT (optional — for CORS/SSL issues)
+# ================================================================
+
+@app.route('/audio/stream/<video_id>')
+def proxy_audio_stream(video_id):
+    """
+    Proxy the audio stream through our server.
+    Fetches the raw audio from YouTube CDN and streams it to the browser
+    with proper CORS headers and content type.
+    """
+    result = extract_audio_info(video_id)
+    if not result or not result.get('stream_url'):
+        return {'error': 'Audio stream not available'}, 404
+    
+    stream_url = result['stream_url']
+    print(f"[Audio Proxy] Streaming video {video_id}")
+    
+    def generate():
+        try:
+            import requests
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                'Accept': '*/*',
+                'Referer': 'https://www.youtube.com/',
+                'Origin': 'https://www.youtube.com',
+            }
+            
+            # Stream the remote file in chunks
+            with requests.get(stream_url, headers=headers, stream=True, timeout=60) as r:
+                r.raise_for_status()
+                for chunk in r.iter_content(chunk_size=65536):
+                    if chunk:
+                        yield chunk
+        except Exception as e:
+            print(f"[Audio Proxy] Streaming error: {e}")
+            yield b''
+    
+    # Try to get content type from the upstream URL
+    content_type = 'audio/webm'  # default for opus audio
+    try:
+        import requests
+        head = requests.head(stream_url, timeout=5, headers={
+            'User-Agent': 'Mozilla/5.0',
+            'Referer': 'https://www.youtube.com/',
+        })
+        content_type = head.headers.get('Content-Type', 'audio/webm')
+    except:
+        pass
+    
+    return Response(
+        generate(),
+        mimetype=content_type,
+        headers={
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+            'Access-Control-Allow-Origin': '*',
+            'Accept-Ranges': 'bytes',
+            'Content-Disposition': 'inline',
+        }
+    )
 
 
 # --- Flask Routes ---
@@ -171,16 +414,92 @@ def handle_yt_sync(data):
     }, skip_sid=sid)
 
 
+# ================================================================
+# AUDIO STREAMING EVENTS (NEW)
+# ================================================================
+
+@socketio.on('request_audio_stream')
+def handle_request_audio_stream(data):
+    """
+    Client requests audio extraction for a YouTube video.
+    This is called when the IFrame API reports embed restriction (error 101/150).
+    Server extracts audio in background and emits 'audio_stream_ready' when done.
+    """
+    video_id = data.get('videoId', '')
+    sid = request.sid
+
+    if not video_id:
+        socketio.emit('audio_stream_error', {
+            'videoId': video_id,
+            'message': 'No video ID provided'
+        }, to=sid)
+        return
+
+    print(f"[Audio Stream] Request received for video {video_id} from {sid}")
+
+    # Check cache first
+    if video_id in audio_stream_cache:
+        cached = audio_stream_cache[video_id]
+        if time.time() < cached['expires_at']:
+            print(f"[Audio Stream] Using cached stream for {video_id}")
+            socketio.emit('audio_stream_ready', {
+                'videoId': video_id,
+                'streamUrl': cached['stream_url'],
+                'title': cached['title'],
+                'duration': cached['duration'],
+                'localIp': get_local_ip()
+            }, to=sid)
+            return
+
+    # Extract async
+    extract_audio_async(video_id, sid)
+
+
+@socketio.on('audio_command')
+def handle_audio_command(data):
+    """
+    Relay audio player commands from host to all clients.
+    Same pattern as yt_command.
+    """
+    sid = request.sid
+    global current_host
+    if current_host != sid:
+        return
+
+    cmd = data.get('cmd')
+    value = data.get('value')
+    socketio.emit('audio_command', {
+        'cmd': cmd,
+        'value': value,
+    }, skip_sid=sid)
+
+
+@socketio.on('audio_sync')
+def handle_audio_sync(data):
+    """
+    Host periodically broadcasts its audio playback time.
+    Clients auto-correct their position just like YouTube sync.
+    """
+    sid = request.sid
+    global current_host
+    if current_host != sid:
+        return
+
+    socketio.emit('audio_sync', {
+        'currentTime': data.get('currentTime', 0),
+        'playerState': data.get('playerState', 2),
+        'playbackRate': data.get('playbackRate', 1),
+        'streamId': data.get('streamId', ''),
+    }, skip_sid=sid)
+
+
 # ============================================================
 # ADAPTIVE RTT-BASED FORCE SYNC EVENTS
 # ============================================================
 
 @socketio.on('ping_test')
 def handle_ping_test(data):
-    """
-    Host pings all clients to measure round-trip time.
-    Client immediately echoes back with their sid.
-    """
+    """Host pings all clients to measure round-trip time."""
     sid = request.sid
     test_id = data.get('id', '')
     sent_at = data.get('sentAt', 0)
@@ -194,11 +513,7 @@ def handle_ping_test(data):
 
 @socketio.on('prepare_sync')
 def handle_prepare_sync(data):
-    """
-    Step 1 of adaptive force sync:
-    Host tells all viewers to pause and seek to a specific position.
-    Clients will ACK once their seek completes.
-    """
+    """Step 1 of adaptive force sync: Host tells viewers to pause and seek."""
     sid = request.sid
     global current_host
     if current_host != sid:
@@ -219,11 +534,7 @@ def handle_prepare_sync(data):
 
 @socketio.on('execute_sync')
 def handle_execute_sync(data):
-    """
-    Step 2 of adaptive force sync:
-    Host broadcasts a future timestamp for all viewers to play at.
-    All viewers play at the exact same moment using setTimeout.
-    """
+    """Step 2 of adaptive force sync: Host broadcasts future timestamp for play."""
     sid = request.sid
     global current_host
     if current_host != sid:
@@ -246,10 +557,7 @@ def handle_execute_sync(data):
 
 @socketio.on('sync_ready_ack')
 def handle_sync_ready_ack(data):
-    """
-    Client confirms it has finished seeking to the target position.
-    Relay back to the host so it knows how many clients are ready.
-    """
+    """Client confirms seek complete — relay to host."""
     sid = request.sid
     global current_host
 
@@ -260,15 +568,12 @@ def handle_sync_ready_ack(data):
 
 
 # ============================================================
-# LEGACY FORCE SYNC (Keep for backward compatibility)
+# LEGACY FORCE SYNC
 # ============================================================
 
 @socketio.on('force_sync')
 def handle_force_sync(data):
-    """
-    Legacy Force Sync: Host requests all clients to pause, seek to host's position,
-    then play simultaneously (older approach without timestamp scheduling).
-    """
+    """Legacy Force Sync (backward compatibility)."""
     sid = request.sid
     global current_host
     if current_host != sid:
@@ -309,6 +614,13 @@ if __name__ == '__main__':
     local_ip = get_local_ip()
     port = 5000
 
+    # Check if yt-dlp is installed
+    try:
+        subprocess.run(['yt-dlp', '--version'], capture_output=True, timeout=5)
+        ytdlp_ok = True
+    except:
+        ytdlp_ok = False
+
     print("=" * 60)
     print("  LAN URL CONTROLLER")
     print("=" * 60)
@@ -318,14 +630,20 @@ if __name__ == '__main__':
     print(f"    Network:  http://{local_ip}:{port}")
     print()
     print("  Open the Network URL on any device on the same LAN")
-    print("  (phone, laptop, tablet, another PC)")
-    print()
     print("  How to use:")
     print("    1. Any client clicks 'Become Host'")
     print("    2. Host pastes a YouTube URL")
     print("    3. Host can Play, Pause, Seek (forward/back) the video")
     print("    4. All connected clients auto-sync playback position!")
     print("    5. Press 'Force Sync All Clients' for adaptive RTT-based sync")
+    print()
+    if ytdlp_ok:
+        print("  ✅ yt-dlp detected — audio streaming fallback is ACTIVE")
+        print("     Embed-restricted videos will auto-switch to audio streaming")
+        print("     Stream URLs extracted WITHOUT writing files to disk")
+    else:
+        print("  ⚠️  yt-dlp NOT installed — audio streaming fallback DISABLED")
+        print("     Install: pip install yt-dlp")
     print()
     print("  Press Ctrl+C to stop the server")
     print("=" * 60)

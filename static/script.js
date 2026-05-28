@@ -1,724 +1,1013 @@
-// ============================================================
-// CONFIGURATION
-// ============================================================
-const CONFIG = {
-    SYNC_INTERVAL: 2000,              // ms - host broadcasts position
-    FORCE_SYNC_SEEK_DELAY: 300,       // ms - delay after seek before playing
-    AUTO_SYNC_THRESHOLD: 2.0,         // seconds - drift before auto-correction
-    AUTO_SYNC_COOLDOWN: 8000,         // ms - min time between auto-corrections
-    AUTO_SYNC_CHECK_INTERVAL: 3000,   // ms - how often viewers check drift
-    MAX_AUTO_SYNC_RETRIES: 2,         // max auto-corrections before force sync
-    FORCE_SYNC_RETRY_DELAY: 10000,    // ms - wait before force sync if auto fails
-    SYNC_BADGE_DISPLAY_TIME: 2500     // ms - show "Synced!" badge duration
-};
+// ========================
+// Configuration
+// ========================
+const SYNC_INTERVAL = 3000;
+const SYNC_THRESHOLD = 2.0;
+const SYNC_CORRECT_COOLDOWN = 1500;
 
-// ============================================================
-// STATE
-// ============================================================
-const state = {
-    isHost: false,
-    isYouTubeVideo: false,
-    currentVideoId: null,
-    playerReady: false,
-    playerState: -1,          // -1=unstarted, 0=ended, 1=playing, 2=paused, 3=buffering
-    currentTime: 0,
-    videoDuration: 0,
-    isSeeking: false,
-    hostCurrentTime: 0,
-    hostPlaybackRate: 1,
-    hostPlayerState: 1,       // what state the host is in
-    hostSyncTimestamp: 0,     // when we last received host sync data
-    isPlayerPlaying: false,
-    syncInProgress: false,
-    lastAutoSyncTime: 0,
-    autoSyncRetryCount: 0,
-    isMuted: false,
-    currentVolume: 100,
-    urlHistoryItems: [],
-    lastKnownGoodTime: 0,     // last verified good position
-    lastHostTimeUpdate: 0     // timestamp of last host time broadcast
-};
+// ========================
+// YouTube IFrame API Setup
+// ========================
+let ytPlayer = null;
+let ytVideoId = null;
+let isYouTubeActive = false;
+let ytReady = false;
+let pendingVideoId = null;
+let isSeeking = false;
 
-// ============================================================
-// DOM REFS
-// ============================================================
-const DOM = {};
+// Audio streaming state
+let audioElement = null;
+let isAudioMode = false;
+let audioStreamId = null;
+let audioSyncInterval = null;
 
-// ============================================================
-// SOCKET
-// ============================================================
-const socket = io();
+// Sync state
+let syncInterval = null;
+let lastSyncTime = 0;
+let lastCorrectionTime = 0;
+let isCurrentlySyncing = false;
+let hostCurrentTime = 0;
+let hostPlayerState = 1;
+let hostPlaybackRate = 1;
+let syncDriftDisplay = 0;
 
-// ============================================================
-// UTILITY
-// ============================================================
-function formatTime(seconds) {
-    if (!seconds || isNaN(seconds)) return '0:00';
-    const m = Math.floor(seconds / 60);
-    const s = Math.floor(seconds % 60);
-    return `${m}:${s.toString().padStart(2, '0')}`;
+// RTT tracking for adaptive sync
+let clientLatencies = {};
+
+// Socket.IO
+let socket;
+let isHost = false;
+let mySid = null;
+let currentRawUrl = '';
+let seekBarInterval = null;
+
+// ========================
+// YouTube IFrame API Loading
+// ========================
+const tag = document.createElement('script');
+tag.src = 'https://www.youtube.com/iframe_api';
+const firstScript = document.getElementsByTagName('script')[0];
+firstScript.parentNode.insertBefore(tag, firstScript);
+
+function onYouTubeIframeAPIReady() {
+    ytReady = true;
+    if (pendingVideoId) {
+        initYTPlayer(pendingVideoId);
+        pendingVideoId = null;
+    }
 }
 
-function extractYouTubeId(url) {
+function initYTPlayer(videoId) {
+    const container = document.getElementById('ytPlayerContainer');
+    container.innerHTML = '';
+    ytPlayer = new YT.Player('ytPlayerContainer', {
+        height: '100%',
+        width: '100%',
+        videoId: videoId,
+        playerVars: {
+            autoplay: 1,
+            controls: 0,
+            disablekb: 0,
+            enablejsapi: 1,
+            fs: 0,
+            modestbranding: 1,
+            rel: 0,
+            origin: window.location.origin
+        },
+        events: {
+            'onReady': onPlayerReady,
+            'onStateChange': onPlayerStateChange,
+            'onError': onPlayerError
+        }
+    });
+}
+
+function onPlayerReady(event) {
+    isYouTubeActive = true;
+    if (isHost) {
+        document.getElementById('ytControls').classList.add('visible');
+        startSyncBroadcaster();
+        startSeekBarUpdater();
+    } else {
+        startSyncReceiver();
+    }
+    event.target.playVideo();
+}
+
+function onPlayerStateChange(event) {
+    const badge = document.getElementById('ytStatusBadge');
+    if (event.data === YT.PlayerState.PLAYING) {
+        badge.textContent = '▶ Playing';
+        badge.style.color = '#4caf50';
+    } else if (event.data === YT.PlayerState.PAUSED) {
+        badge.textContent = '⏸ Paused';
+        badge.style.color = '#ff9800';
+    } else if (event.data === YT.PlayerState.ENDED) {
+        badge.textContent = '⏹ Ended';
+        badge.style.color = '#888';
+        stopSyncBroadcaster();
+    } else if (event.data === YT.PlayerState.BUFFERING) {
+        badge.textContent = '⏳ Loading...';
+        badge.style.color = '#00d2ff';
+    }
+}
+
+function onPlayerError(event) {
+    console.log('YT Error:', event.data);
+    if (event.data === 101 || event.data === 150) {
+        // Embed restricted — fall back to audio streaming
+        showToast('Embed restricted — switching to audio streaming');
+        switchToAudioStream(ytVideoId);
+    } else {
+        showToast('YouTube error: ' + event.data);
+    }
+}
+
+// ========================
+// Audio Streaming Mode
+// ========================
+function switchToAudioStream(videoId) {
+    if (!videoId) {
+        console.error('[Audio] No video ID provided');
+        return;
+    }
+    
+    console.log('[Audio] Switching to audio mode for video:', videoId);
+    
+    document.getElementById('ytPlayerContainer').style.display = 'none';
+    document.getElementById('restrictedMsg').classList.remove('visible');
+    document.getElementById('genericFrame').style.display = 'none';
+    
+    const audioContainer = document.getElementById('audioPlayerContainer');
+    audioContainer.classList.add('visible');
+    
+    isYouTubeActive = false;
+    isAudioMode = true;
+    audioStreamId = videoId;
+    
+    // Reset audio player UI
+    document.getElementById('audioCurrentTime').textContent = '0:00';
+    document.getElementById('audioDuration').textContent = '0:00';
+    document.getElementById('audioSeekBar').value = 0;
+    document.getElementById('audioSeekBar').disabled = false;
+    document.getElementById('audioPlayPauseBtn').textContent = '▶';
+    
+    // Show loading state
+    document.getElementById('audioLoading').textContent = '⏳ Extracting audio from YouTube...';
+    document.getElementById('audioLoading').classList.add('visible');
+    document.getElementById('audioTitle').textContent = 'Extracting audio...';
+    
+    // Request audio stream from server
+    socket.emit('request_audio_stream', { videoId: videoId });
+    
+    // Start sync if host
+    if (isHost) {
+        document.getElementById('ytControls').classList.add('visible');
+        startAudioSyncBroadcaster();
+    } else {
+        startAudioSyncReceiver();
+    }
+}
+
+function initAudioPlayer(streamUrl, title) {
+    if (audioElement) {
+        audioElement.pause();
+        audioElement.src = '';
+        audioElement.load();
+        audioElement = null;
+    }
+    
+    audioElement = new Audio();
+    audioElement.crossOrigin = 'anonymous';
+    audioElement.preload = 'auto';
+    
+    // Don't set type - let the browser detect it from the server response
+    audioElement.src = streamUrl;
+    
+    document.getElementById('audioTitle').textContent = title || 'Audio Stream';
+    document.getElementById('audioSubtitle').textContent = 'Server-streamed audio';
+    document.getElementById('audioLoading').classList.remove('visible');
+    
+    // Clear any previous error state on the seekbar
+    document.getElementById('audioSeekBar').disabled = false;
+    
+    audioElement.addEventListener('loadedmetadata', () => {
+        const dur = audioElement.duration;
+        if (isFinite(dur) && dur > 0) {
+            document.getElementById('audioDuration').textContent = formatTime(dur);
+            document.getElementById('audioSeekBar').max = Math.floor(dur) || 100;
+        } else {
+            document.getElementById('audioDuration').textContent = '∞';
+        }
+    });
+    
+    audioElement.addEventListener('timeupdate', () => {
+        if (!audioElement) return;
+        document.getElementById('audioCurrentTime').textContent = formatTime(audioElement.currentTime);
+        const dur = audioElement.duration;
+        if (dur && isFinite(dur) && dur > 0) {
+            const pct = (audioElement.currentTime / dur) * 100;
+            document.getElementById('audioSeekBar').value = pct;
+        }
+    });
+    
+    audioElement.addEventListener('canplay', () => {
+        console.log('[Audio] Can play now');
+        audioElement.play().catch(e => console.log('[Audio] Autoplay blocked:', e));
+    });
+    
+    audioElement.addEventListener('ended', () => {
+        document.getElementById('audioPlayPauseBtn').textContent = '▶';
+    });
+    
+    audioElement.addEventListener('play', () => {
+        document.getElementById('audioPlayPauseBtn').textContent = '⏸';
+        if (isHost) socket.emit('audio_command', { cmd: 'play' });
+    });
+    
+    audioElement.addEventListener('pause', () => {
+        document.getElementById('audioPlayPauseBtn').textContent = '▶';
+        if (isHost) socket.emit('audio_command', { cmd: 'pause' });
+    });
+    
+    audioElement.addEventListener('error', (e) => {
+        console.error('[Audio] Error:', e);
+        const err = audioElement.error;
+        let msg = '❌ Audio stream failed';
+        if (err) {
+            switch(err.code) {
+                case MediaError.MEDIA_ERR_ABORTED: msg = 'Playback aborted'; break;
+                case MediaError.MEDIA_ERR_NETWORK: msg = 'Network error'; break;
+                case MediaError.MEDIA_ERR_DECODE: msg = 'Decode error'; break;
+                case MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED: msg = 'Format not supported'; break;
+            }
+        }
+        // Try reloading once
+        if (!audioElement._retried) {
+            audioElement._retried = true;
+            console.log('[Audio] Retrying...');
+            setTimeout(() => {
+                audioElement.load();
+                audioElement.play().catch(() => {});
+            }, 1000);
+        } else {
+            document.getElementById('audioLoading').textContent = msg;
+            document.getElementById('audioLoading').classList.add('visible');
+            showToast(msg);
+        }
+    });
+    
+    // Initial play attempt
+    audioElement.play().catch(e => {
+        console.log('[Audio] Initial play deferred:', e.message);
+    });
+}
+
+function audioTogglePlay() {
+    if (!audioElement) return;
+    if (audioElement.paused) {
+        audioElement.play();
+        socket.emit('audio_command', { cmd: 'play' });
+    } else {
+        audioElement.pause();
+        socket.emit('audio_command', { cmd: 'pause' });
+    }
+}
+
+function audioSkip(seconds) {
+    if (!audioElement) return;
+    const newTime = Math.max(0, audioElement.currentTime + seconds);
+    audioElement.currentTime = newTime;
+    socket.emit('audio_command', { cmd: 'seek', value: newTime });
+}
+
+function audioSeekTo(value) {
+    if (!audioElement || !audioElement.duration) return;
+    const newTime = (value / 100) * audioElement.duration;
+    audioElement.currentTime = newTime;
+    socket.emit('audio_command', { cmd: 'seek', value: newTime });
+}
+
+function startAudioSyncBroadcaster() {
+    if (audioSyncInterval) clearInterval(audioSyncInterval);
+    audioSyncInterval = setInterval(() => {
+        if (!audioElement || !isAudioMode) return;
+        // Only broadcast if actually playing (not paused)
+        const currentTime = audioElement.currentTime || 0;
+        const playerState = audioElement.paused ? 2 : 1;
+        const playbackRate = audioElement.playbackRate || 1;
+        
+        socket.emit('audio_sync', {
+            currentTime: currentTime,
+            playerState: playerState,
+            playbackRate: playbackRate,
+            streamId: audioStreamId
+        });
+    }, SYNC_INTERVAL);
+}
+
+function startAudioSyncReceiver() {}
+
+// ========================
+// Sync: Host broadcasts time
+// ========================
+function startSyncBroadcaster() {
+    if (syncInterval) clearInterval(syncInterval);
+    syncInterval = setInterval(() => {
+        if (!ytPlayer || !isYouTubeActive) return;
+        try {
+            const current = ytPlayer.getCurrentTime();
+            const state = ytPlayer.getPlayerState();
+            const rate = ytPlayer.getPlaybackRate ? ytPlayer.getPlaybackRate() : 1;
+            socket.emit('yt_sync', {
+                currentTime: current,
+                playerState: state,
+                playbackRate: rate,
+            });
+        } catch (e) {}
+    }, SYNC_INTERVAL);
+}
+
+function stopSyncBroadcaster() {
+    if (syncInterval) {
+        clearInterval(syncInterval);
+        syncInterval = null;
+    }
+}
+
+function startSyncReceiver() {}
+
+function stopSyncReceiver() {}
+
+function autoCorrectSync(hostTime, hostState) {
+    if (!ytPlayer || !isYouTubeActive) return false;
+    if (isHost) return false;
+
+    const now = Date.now();
+    if (now - lastCorrectionTime < SYNC_CORRECT_COOLDOWN) return false;
+    if (isSeeking) return false;
+
+    try {
+        const clientTime = ytPlayer.getCurrentTime();
+        const clientState = ytPlayer.getPlayerState();
+        const drift = hostTime - clientTime;
+        syncDriftDisplay = drift;
+
+        const badge = document.getElementById('viewerSyncBadge');
+        const absDrift = Math.abs(drift);
+
+        if (absDrift > 1.0) {
+            badge.classList.add('active');
+            badge.textContent = `🔄 ${drift > 0 ? 'Catching up' : 'Rewinding'} (${drift.toFixed(1)}s off)`;
+        } else {
+            badge.classList.remove('active');
+        }
+
+        if (absDrift <= SYNC_THRESHOLD) return false;
+
+        if (hostState === 2 && absDrift < 5) {
+            if (clientState === 1) {
+                ytPlayer.pauseVideo();
+            }
+            return false;
+        }
+
+        console.log(`Auto-sync: Drift=${drift.toFixed(2)}s, Correcting to ${hostTime.toFixed(2)}s`);
+        ytPlayer.seekTo(hostTime, true);
+        lastCorrectionTime = now;
+
+        if (hostState === 1 && clientState !== 1) {
+            ytPlayer.playVideo();
+        } else if (hostState === 2 && clientState !== 2) {
+            ytPlayer.pauseVideo();
+        }
+
+        try {
+            if (hostPlaybackRate && ytPlayer.getPlaybackRate) {
+                const currentRate = ytPlayer.getPlaybackRate();
+                if (Math.abs(currentRate - hostPlaybackRate) > 0.01) {
+                    ytPlayer.setPlaybackRate(hostPlaybackRate);
+                }
+            }
+        } catch(e) {}
+
+        showToast(`🔄 Synced: ${drift > 0 ? 'ahead by' : 'behind by'} ${absDrift.toFixed(1)}s`);
+        return true;
+    } catch (e) {
+        console.log('Sync check failed:', e);
+        return false;
+    }
+}
+
+// ========================
+// Adaptive Force Sync
+// ========================
+async function hostForceSyncAll() {
+    if (!isHost) return;
+    // Handle audio mode force sync
+    if (isAudioMode && audioElement) {
+        const hostTime = audioElement.currentTime;
+        const hostState = audioElement.paused ? 2 : 1;
+        const hostRate = audioElement.playbackRate || 1;
+        
+        socket.emit('audio_sync', {
+            currentTime: hostTime,
+            playerState: hostState,
+            playbackRate: hostRate,
+            streamId: audioStreamId
+        });
+        
+        showToast('🔄 Audio sync broadcast to all clients');
+        return;
+    }
+
+    if (!ytPlayer || !isYouTubeActive) return;
+
+    const hostTime = ytPlayer.getCurrentTime();
+    const hostState = ytPlayer.getPlayerState();
+    const hostRate = ytPlayer.getPlaybackRate ? ytPlayer.getPlaybackRate() : 1;
+    const wasPlaying = (hostState === 1);
+
+    await measureClientLatencies();
+
+    const rttValues = Object.values(clientLatencies);
+    const maxRtt = rttValues.length > 0 ? Math.max(...rttValues) : 200;
+    const seekWaitMs = Math.max(400, maxRtt * 2.5);
+
+    if (wasPlaying) {
+        ytPlayer.pauseVideo();
+    }
+
+    socket.emit('prepare_sync', {
+        targetTime: hostTime,
+        playbackRate: hostRate,
+        hostState: hostState
+    });
+
+    showToast(`🔄 Force syncing... (maxRTT: ${maxRtt.toFixed(0)}ms)`);
+
+    await Promise.race([
+        waitForClientAcks(seekWaitMs),
+        new Promise(r => setTimeout(r, seekWaitMs + 500))
+    ]);
+
+    const executeAt = Date.now() + 50;
+    socket.emit('execute_sync', {
+        executeAt: executeAt,
+        hostState: hostState,
+        playbackRate: hostRate,
+        targetTime: hostTime
+    });
+
+    const localDelay = executeAt - Date.now();
+    if (localDelay > 0 && wasPlaying) {
+        await new Promise(r => setTimeout(r, localDelay));
+        ytPlayer.seekTo(hostTime, true);
+        await new Promise(r => setTimeout(r, 80));
+        ytPlayer.playVideo();
+    } else if (wasPlaying) {
+        ytPlayer.seekTo(hostTime, true);
+        setTimeout(() => ytPlayer.playVideo(), 80);
+    } else {
+        ytPlayer.seekTo(hostTime, true);
+    }
+
+    showToast('✅ Force sync complete');
+}
+
+function measureClientLatencies() {
+    return new Promise((resolve) => {
+        const testId = Date.now() + '_' + Math.random();
+        const sentAt = Date.now();
+        let responded = false;
+
+        const handler = (data) => {
+            if (data.id === testId) {
+                const rtt = Date.now() - sentAt;
+                clientLatencies[data.sid || 'unknown'] = rtt;
+                responded = true;
+            }
+        };
+
+        socket.on('pong_test', handler);
+        socket.emit('ping_test', { id: testId, sentAt });
+
+        setTimeout(() => {
+            socket.off('pong_test', handler);
+            if (!responded) {
+                clientLatencies['default'] = 200;
+            }
+            resolve();
+        }, 1000);
+    });
+}
+
+function waitForClientAcks(timeoutMs) {
+    return new Promise((resolve) => {
+        let ackCount = 0;
+        const ackHandler = (data) => {
+            ackCount++;
+            if (ackCount >= 1) {
+                socket.off('sync_ready_ack', ackHandler);
+                resolve(true);
+            }
+        };
+        socket.on('sync_ready_ack', ackHandler);
+        setTimeout(() => {
+            socket.off('sync_ready_ack', ackHandler);
+            resolve(ackCount > 0);
+        }, timeoutMs);
+    });
+}
+
+// ========================
+// Socket.IO Setup
+// ========================
+function initSocket() {
+    socket = io();
+
+    socket.on('connect', () => {
+        mySid = socket.id;
+        document.getElementById('connDot').style.background = '#4caf50';
+        document.getElementById('myIdBadge').textContent = socket.id.substring(0, 8) + '...';
+        showToast('Connected to server');
+    });
+
+    socket.on('disconnect', () => {
+        document.getElementById('connDot').style.background = '#666';
+        showToast('Disconnected from server');
+    });
+
+    socket.on('host_changed', (data) => {
+        updateHostDisplay(data.host_sid);
+        if (data.url !== undefined) {
+            loadUrl(data.url);
+        }
+        if (isHost && data.host_sid && data.host_sid !== mySid) {
+            releaseLocalHost();
+        }
+    });
+
+    socket.on('url_update', (data) => {
+        loadUrl(data.url);
+        document.getElementById('statusText').textContent = '📺 Live - URL pushed by host';
+        showToast('New URL received from host');
+    });
+
+    socket.on('clients_update', (data) => {
+        document.getElementById('clientCountDisplay').textContent = data.count;
+        renderClients(data.clients);
+    });
+
+    socket.on('host_released', () => {
+        if (isHost) releaseLocalHost();
+        updateHostDisplay(null);
+    });
+
+    socket.on('you_are_host', () => {
+        isHost = true;
+        document.getElementById('hostBtn').textContent = '👑 Release Host';
+        document.getElementById('hostBtn').classList.add('active');
+        document.getElementById('hostSection').classList.remove('hidden');
+        updateHostDisplay(mySid);
+        showToast('You are now the host!');
+        if (isYouTubeActive && ytPlayer) {
+            document.getElementById('ytControls').classList.add('visible');
+            startSeekBarUpdater();
+            startSyncBroadcaster();
+        }
+    });
+
+    socket.on('host_error', (data) => {
+        showToast(data.message || 'Error becoming host');
+    });
+
+    // YouTube commands from host
+    socket.on('yt_command', (data) => {
+        if (isHost) return;
+        if (!ytPlayer || !isYouTubeActive) return;
+        const cmd = data.cmd;
+        const value = data.value;
+        switch (cmd) {
+            case 'play': ytPlayer.playVideo(); break;
+            case 'pause': ytPlayer.pauseVideo(); break;
+            case 'seek': ytPlayer.seekTo(value, true); break;
+            case 'set_volume': ytPlayer.setVolume(value); break;
+            case 'mute': ytPlayer.mute(); break;
+            case 'unmute': ytPlayer.unMute(); break;
+            case 'load': loadYouTubeVideo(value); break;
+        }
+    });
+
+    // YouTube sync from host
+    socket.on('yt_sync', (data) => {
+        if (isHost) return;
+        hostCurrentTime = data.currentTime || 0;
+        hostPlayerState = data.playerState || 1;
+        hostPlaybackRate = data.playbackRate || 1;
+        autoCorrectSync(hostCurrentTime, hostPlayerState);
+    });
+
+    // RTT ping/pong
+    socket.on('ping_test', (data) => {
+        socket.emit('pong_test', { id: data.id, sid: mySid });
+    });
+
+    // Audio stream events
+    socket.on('audio_stream_ready', (data) => {
+        console.log('Audio stream ready:', data);
+    
+        // Use the server proxy URL instead of raw YouTube CDN URL
+        const proxyUrl = `/audio/stream/${data.videoId}`;
+    
+        showToast(`🎵 Audio: "${data.title}"`);
+        initAudioPlayer(proxyUrl, data.title);
+    });
+
+    socket.on('audio_stream_error', (data) => {
+        console.error('Audio stream error:', data);
+        document.getElementById('audioLoading').textContent = '❌ ' + (data.message || 'Failed to extract audio');
+        document.getElementById('audioLoading').classList.add('visible');
+        showToast('Audio extraction failed: ' + (data.message || 'unknown error'));
+    });
+
+    socket.on('audio_command', (data) => {
+        if (isHost || !audioElement) return;
+        switch (data.cmd) {
+            case 'play': audioElement.play(); break;
+            case 'pause': audioElement.pause(); break;
+            case 'seek': audioElement.currentTime = data.value; break;
+        }
+    });
+
+    socket.on('audio_sync', (data) => {
+        if (isHost || !audioElement || !isAudioMode) return;
+    
+        const hostTime = data.currentTime || 0;
+        const hostState = data.playerState || 2;
+        const clientTime = audioElement.currentTime || 0;
+        const drift = hostTime - clientTime;
+    
+        // Sync badge update
+        const badge = document.getElementById('viewerSyncBadge');
+        if (Math.abs(drift) > 1.0) {
+            badge.classList.add('active');
+            badge.textContent = `🔄 ${drift > 0 ? 'Catching up' : 'Rewinding'} (${drift.toFixed(1)}s off)`;
+        } else {
+            badge.classList.remove('active');
+        }
+    
+        if (Math.abs(drift) > SYNC_THRESHOLD) {
+            console.log(`[Audio Sync] Drift: ${drift.toFixed(2)}s, correcting to ${hostTime.toFixed(2)}s`);
+            audioElement.currentTime = hostTime;
+        }
+    
+        // Sync play/pause state
+        if (hostState === 1 && audioElement.paused) {
+            audioElement.play().catch(e => {});
+        } else if (hostState === 2 && !audioElement.paused) {
+            audioElement.pause();
+        }
+    
+        // Sync playback rate
+        if (data.playbackRate && data.playbackRate !== audioElement.playbackRate) {
+            audioElement.playbackRate = data.playbackRate;
+        }
+    });
+
+    // Client-side prepare_sync handler
+    socket.on('prepare_sync', (data) => {
+        if (isHost) return;
+        if (!ytPlayer || !isYouTubeActive) return;
+
+        const targetTime = data.targetTime || 0;
+        const playbackRate = data.playbackRate || 1;
+
+        const badge = document.getElementById('viewerSyncBadge');
+        badge.classList.add('active');
+        badge.textContent = '🔄 Preparing sync...';
+
+        ytPlayer.pauseVideo();
+        ytPlayer.seekTo(targetTime, true);
+
+        const checkSeek = setInterval(() => {
+            try {
+                const current = ytPlayer.getCurrentTime();
+                if (Math.abs(current - targetTime) < 1.0) {
+                    clearInterval(checkSeek);
+                    socket.emit('sync_ready_ack', { sid: mySid });
+                    console.log(`[Client] Seek confirmed at ${current.toFixed(2)}s`);
+                }
+            } catch(e) {}
+        }, 50);
+
+        setTimeout(() => {
+            clearInterval(checkSeek);
+            socket.emit('sync_ready_ack', { sid: mySid });
+        }, 2000);
+    });
+
+    // Client-side execute_sync handler
+    socket.on('execute_sync', (data) => {
+        if (isHost) return;
+        if (!ytPlayer || !isYouTubeActive) return;
+
+        const executeAt = data.executeAt || 0;
+        const hostState = data.hostState || 1;
+        const playbackRate = data.playbackRate || 1;
+
+        const now = Date.now();
+        let delay = executeAt - now;
+        if (delay < 0) delay = 0;
+
+        console.log(`[Client] Scheduling play in ${delay}ms`);
+
+        const badge = document.getElementById('viewerSyncBadge');
+        badge.textContent = `⏱ Playing in ${(delay / 1000).toFixed(1)}s...`;
+
+        try {
+            if (playbackRate && ytPlayer.setPlaybackRate) {
+                ytPlayer.setPlaybackRate(playbackRate);
+            }
+        } catch(e) {}
+
+        setTimeout(() => {
+            if (hostState === 1) {
+                ytPlayer.playVideo();
+                badge.textContent = '✅ Synced!';
+                showToast('✅ Force synced to host');
+            } else {
+                badge.textContent = '✅ Synced (paused)';
+                showToast('✅ Force synced (paused)');
+            }
+            setTimeout(() => {
+                badge.classList.remove('active');
+            }, 2000);
+        }, delay);
+    });
+}
+
+// ========================
+// Core Functions
+// ========================
+function toggleHost() {
+    if (isHost) {
+        socket.emit('release_host');
+    } else {
+        socket.emit('claim_host');
+    }
+}
+
+function releaseLocalHost() {
+    isHost = false;
+    document.getElementById('hostBtn').textContent = '👑 Become Host';
+    document.getElementById('hostBtn').classList.remove('active');
+    document.getElementById('hostSection').classList.add('hidden');
+    document.getElementById('ytControls').classList.remove('visible');
+    document.getElementById('viewerSyncBadge').classList.remove('active');
+    if (seekBarInterval) {
+        clearInterval(seekBarInterval);
+        seekBarInterval = null;
+    }
+    stopSyncBroadcaster();
+    if (isYouTubeActive && ytPlayer) {
+        startSyncReceiver();
+    }
+}
+
+function sendUrl() {
+    const input = document.getElementById('urlInput');
+    const url = input.value.trim();
+    if (!url) {
+        showToast('Please enter a URL');
+        return;
+    }
+    let finalUrl = url;
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+        finalUrl = 'https://' + url;
+    }
+    socket.emit('send_url', { url: finalUrl });
+    document.getElementById('broadcastingUrl').textContent = finalUrl;
+    loadUrl(finalUrl);
+    input.value = '';
+    showToast('URL sent to all clients');
+}
+
+function extractVideoId(url) {
+    if (!url) return null;
     const patterns = [
-        /(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/,
-        /^([a-zA-Z0-9_-]{11})$/
+        /(?:youtube\.com\/watch\?v=|youtube\.com\/watch\?.*&v=)([^&\n?#]+)/,
+        /youtu\.be\/([^?&\n#]+)/,
+        /youtube\.com\/embed\/([^?&\n#]+)/,
+        /youtube\.com\/v\/([^?&\n#]+)/,
+        /youtube\.com\/e\/([^?&\n#]+)/,
+        /youtube\.com\/shorts\/([^?&\n#]+)/,
+        /youtube\.com\/live\/([^?&\n#]+)/,
+        /youtube\.com\/watch\/([^?&\n#]+)/
     ];
-    for (const p of patterns) {
-        const m = url.match(p);
-        if (m) return m[1];
+    for (let pattern of patterns) {
+        const match = url.match(pattern);
+        if (match && match[1]) {
+            return match[1];
+        }
     }
     return null;
 }
 
-function sendCommand(func, args) {
-    if (!DOM.player || !DOM.player.contentWindow) return;
-    const msg = JSON.stringify({
-        event: 'command',
-        func: func,
-        args: args !== undefined ? args : ''
-    });
-    DOM.player.contentWindow.postMessage(msg, '*');
-}
+function loadUrl(url) {
+    currentRawUrl = url;
 
-// ============================================================
-// PLAYER MANAGEMENT
-// ============================================================
-function loadYouTubeVideo(videoId) {
-    state.isYouTubeVideo = true;
-    state.currentVideoId = videoId;
-    DOM.noEmbedMessage.style.display = 'none';
-    DOM.fallbackLink.style.display = 'none';
-    const embedUrl = `https://www.youtube.com/embed/${videoId}?enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}&widgetid=1&autoplay=0`;
-    DOM.player.src = embedUrl;
-    updateHostControls();
-}
+    document.getElementById('placeholder').style.display = 'none';
+    document.getElementById('ytPlayerContainer').style.display = 'none';
+    document.getElementById('genericFrame').style.display = 'none';
+    document.getElementById('restrictedMsg').classList.remove('visible');
+    document.getElementById('audioPlayerContainer').classList.remove('visible');
+    document.getElementById('viewerSyncBadge').classList.remove('active');
 
-function loadRegularUrl(url) {
-    state.isYouTubeVideo = false;
-    state.currentVideoId = null;
-    DOM.noEmbedMessage.style.display = 'none';
-    DOM.fallbackLink.style.display = 'none';
-    DOM.player.src = url;
-    updateHostControls();
-}
-
-function showNonEmbeddable(videoId, directUrl) {
-    state.isYouTubeVideo = false;
-    state.currentVideoId = null;
-    DOM.player.src = 'about:blank';
-    DOM.directLinkBtn.href = directUrl;
-    DOM.noEmbedMessage.style.display = 'flex';
-    DOM.fallbackLink.style.display = 'none';
-    updateHostControls();
-}
-
-function updateHostControls() {
-    if (state.isHost) {
-        if (state.isYouTubeVideo && state.currentVideoId) {
-            DOM.ytControls.style.display = 'grid';
-            DOM.noYtControls.style.display = 'none';
-        } else {
-            DOM.ytControls.style.display = 'none';
-            DOM.noYtControls.style.display = 'block';
-        }
+    if (!url) {
+        document.getElementById('placeholder').style.display = 'flex';
+        document.getElementById('statusText').textContent = 'Waiting for host to send a URL...';
+        return;
     }
-}
 
-// ============================================================
-// URL HANDLING
-// ============================================================
-function processUrl(url) {
-    const videoId = extractYouTubeId(url);
+    const videoId = extractVideoId(url);
     if (videoId) {
-        const youtubeUrl = `https://www.youtube.com/watch?v=${videoId}`;
         loadYouTubeVideo(videoId);
-        DOM.fallbackUrl.href = youtubeUrl;
-        DOM.fallbackLink.style.display = 'block';
-        addToHistory(url);
-    } else {
-        loadRegularUrl(url);
-        DOM.fallbackLink.style.display = 'none';
-        addToHistory(url);
-    }
-}
-
-function addToHistory(url) {
-    state.urlHistoryItems = state.urlHistoryItems.filter(u => u !== url);
-    state.urlHistoryItems.unshift(url);
-    if (state.urlHistoryItems.length > 20) state.urlHistoryItems.pop();
-    renderUrlHistory();
-}
-
-function renderUrlHistory() {
-    if (state.urlHistoryItems.length === 0) {
-        DOM.urlHistory.innerHTML = '<div class="empty-state">No URLs sent yet.</div>';
+        document.getElementById('broadcastingUrl').textContent = url;
         return;
     }
-    DOM.urlHistory.innerHTML = state.urlHistoryItems.map(url =>
-        `<div class="url-history-item" onclick="processUrl('${url.replace(/'/g, "\\'")}')">${escapeHtml(url)}</div>`
-    ).join('');
+
+    document.getElementById('genericFrame').src = url;
+    document.getElementById('genericFrame').style.display = 'block';
+    document.getElementById('statusText').textContent = '📺 Live - URL pushed by host';
+    document.getElementById('broadcastingUrl').textContent = url;
 }
 
-function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
-}
+function loadYouTubeVideo(videoId) {
+    ytVideoId = videoId;
 
-// ============================================================
-// SYNC SYSTEM — IMPROVED
-// ============================================================
+    const container = document.getElementById('ytPlayerContainer');
+    const restricted = document.getElementById('restrictedMsg');
+    const generic = document.getElementById('genericFrame');
+    const audioContainer = document.getElementById('audioPlayerContainer');
 
-/**
- * Smart Auto-Sync for Viewers
- * 
- * Logic:
- * - Only correct if host is PLAYING (state=1)
- * - Only correct if we are NOT buffering (state=3)
- * - Only correct if drift > threshold AND it's been long enough since last correction
- * - Do ONE clean cycle: pause → seek → resume (no continuous skipping)
- * - If auto-correction fails repeatedly → trigger force sync
- */
-function checkDriftAndCorrect() {
-    // Only viewers need to auto-correct
-    if (state.isHost) return;
-    
-    // Don't interfere if a sync is already in progress
-    if (state.syncInProgress) return;
-    
-    // Must have YouTube video loaded and player ready
-    if (!state.isYouTubeVideo || !state.currentVideoId || !state.playerReady) return;
-    
-    // Don't correct if player hasn't started yet (state -1 or 0)
-    if (state.playerState === -1 || state.playerState === 0) return;
-    
-    // Don't correct if we're buffering — let it resolve naturally
-    if (state.playerState === 3) return;
-    
-    // Don't correct if host is paused — no point syncing position on a paused video
-    if (state.hostPlayerState !== 1) return;
-    
-    // Don't correct if we haven't received host data recently
-    const now = Date.now();
-    if (now - state.lastHostTimeUpdate > 10000) return; // No host data for 10s
-    
-    // Respect cooldown between corrections
-    if (now - state.lastAutoSyncTime < CONFIG.AUTO_SYNC_COOLDOWN) return;
-    
-    // Calculate estimated host time
-    const timeSinceHostUpdate = (now - state.lastHostTimeUpdate) / 1000;
-    let estimatedHostTime;
-    
-    if (state.hostPlayerState === 1) {
-        // Host is playing — estimate forward from last known position
-        estimatedHostTime = state.hostCurrentTime + timeSinceHostUpdate;
-    } else {
-        // Host is paused — time is static
-        estimatedHostTime = state.hostCurrentTime;
-    }
-    
-    // Clamp to valid range
-    estimatedHostTime = Math.max(0, Math.min(estimatedHostTime, state.videoDuration));
-    
-    // Calculate drift
-    const drift = Math.abs(state.currentTime - estimatedHostTime);
-    
-    // Only correct if drift exceeds threshold
-    if (drift <= CONFIG.AUTO_SYNC_THRESHOLD) {
-        // Everything is fine — reset retry counter
-        state.autoSyncRetryCount = 0;
+    restricted.classList.remove('visible');
+    generic.style.display = 'none';
+    audioContainer.classList.remove('visible');
+
+    if (!ytReady) {
+        pendingVideoId = videoId;
+        container.style.display = 'block';
         return;
     }
-    
-    // ===== WE NEED TO CORRECT =====
-    state.autoSyncRetryCount++;
-    state.lastAutoSyncTime = now;
-    
-    console.log(
-        `Auto-sync: drift=${drift.toFixed(2)}s, ` +
-        `local=${state.currentTime.toFixed(2)}, ` +
-        `host_est=${estimatedHostTime.toFixed(2)}, ` +
-        `retry=${state.autoSyncRetryCount}/${CONFIG.MAX_AUTO_SYNC_RETRIES}`
-    );
-    
-    // Check if we've retried too many times
-    if (state.autoSyncRetryCount > CONFIG.MAX_AUTO_SYNC_RETRIES) {
-        console.log('Auto-sync failed repeatedly — triggering force sync');
-        triggerViewerForceSync();
-        return;
-    }
-    
-    // Perform clean correction: pause → seek → resume
-    performCleanCorrection(estimatedHostTime);
-}
 
-/**
- * Clean correction: pause → seek → resume
- * No continuous skipping — just one smooth adjustment
- */
-function performCleanCorrection(targetTime) {
-    state.syncInProgress = true;
-    
-    const driftAmount = Math.abs(state.currentTime - targetTime);
-    
-    // Show badge
-    DOM.viewerSyncBadge.textContent = `🔄 Syncing (${driftAmount.toFixed(1)}s off)`;
-    DOM.viewerSyncBadge.className = 'viewer-sync-badge syncing';
-    DOM.viewerSyncBadge.style.display = 'block';
-    
-    // Step 1: Pause
-    sendCommand('pauseVideo');
-    
-    // Step 2: Seek to target position
-    const seekTime = Math.max(0, Math.min(targetTime, state.videoDuration));
-    sendCommand('seekTo', [seekTime, true]);
-    
-    // Step 3: After seek lands, resume if host is playing
-    setTimeout(() => {
-        if (state.hostPlayerState === 1) {
-            sendCommand('playVideo');
-            state.isPlayerPlaying = true;
-        }
-        
-        state.syncInProgress = false;
-        
-        // Update badge to show success
-        DOM.viewerSyncBadge.textContent = '✅ Synced';
-        DOM.viewerSyncBadge.className = 'viewer-sync-badge synced';
-        
-        setTimeout(() => {
-            DOM.viewerSyncBadge.style.display = 'none';
-        }, CONFIG.SYNC_BADGE_DISPLAY_TIME);
-        
-    }, CONFIG.FORCE_SYNC_SEEK_DELAY);
-}
+    if (ytPlayer) {
+        container.style.display = 'block';
+        ytPlayer.loadVideoById(videoId);
+        isYouTubeActive = true;
+        document.getElementById('statusText').textContent = '▶ YouTube video loaded';
 
-/**
- * Force sync — when auto-correction keeps failing
- * Does the same thing but with more aggressive seeking
- */
-function triggerViewerForceSync() {
-    state.syncInProgress = true;
-    state.autoSyncRetryCount = 0;
-    
-    DOM.viewerSyncBadge.textContent = '🔄 Force syncing...';
-    DOM.viewerSyncBadge.className = 'viewer-sync-badge syncing';
-    DOM.viewerSyncBadge.style.display = 'block';
-    
-    // Pause
-    sendCommand('pauseVideo');
-    state.isPlayerPlaying = false;
-    
-    // Seek to host's exact last known position
-    const seekTime = Math.max(0, Math.min(state.hostCurrentTime, state.videoDuration));
-    sendCommand('seekTo', [seekTime, true]);
-    
-    // Resume after seek
-    setTimeout(() => {
-        if (state.hostPlayerState === 1) {
-            sendCommand('playVideo');
-            state.isPlayerPlaying = true;
-        }
-        
-        DOM.viewerSyncBadge.textContent = '✅ Synced';
-        DOM.viewerSyncBadge.className = 'viewer-sync-badge synced';
-        
-        setTimeout(() => {
-            DOM.viewerSyncBadge.style.display = 'none';
-            state.syncInProgress = false;
-        }, CONFIG.SYNC_BADGE_DISPLAY_TIME);
-    }, CONFIG.FORCE_SYNC_SEEK_DELAY);
-}
-
-/**
- * Host force sync — manual button
- */
-function hostForceSyncAll() {
-    if (!state.isHost || !state.isYouTubeVideo || !state.currentVideoId) return;
-    
-    DOM.forceSyncBtn.disabled = true;
-    DOM.forceSyncBtn.textContent = '⏳ Syncing all...';
-    
-    socket.emit('force_sync', {});
-    
-    setTimeout(() => {
-        DOM.forceSyncBtn.disabled = false;
-        DOM.forceSyncBtn.textContent = '🔄 Force Sync All Clients';
-    }, 1500);
-}
-
-/**
- * Viewer receives force sync from host
- */
-function handleForceSync(data) {
-    if (state.isHost) return;
-    if (!state.isYouTubeVideo || !state.currentVideoId) return;
-    
-    state.syncInProgress = true;
-    state.autoSyncRetryCount = 0;
-    state.lastAutoSyncTime = Date.now();
-    
-    DOM.viewerSyncBadge.textContent = '🔄 Host syncing all...';
-    DOM.viewerSyncBadge.className = 'viewer-sync-badge syncing';
-    DOM.viewerSyncBadge.style.display = 'block';
-    
-    // Pause
-    sendCommand('pauseVideo');
-    state.isPlayerPlaying = false;
-    
-    // Seek to host's position
-    const seekTime = data.currentTime || 0;
-    state.hostPlaybackRate = data.playbackRate || 1;
-    state.hostPlayerState = data.playerState !== undefined ? data.playerState : 1;
-    sendCommand('seekTo', [seekTime, true]);
-}
-
-function handlePlayAll(data) {
-    if (state.isHost) return;
-    if (!state.isYouTubeVideo || !state.currentVideoId) return;
-    
-    // Set playback rate
-    if (state.hostPlaybackRate !== 1) {
-        sendCommand('setPlaybackRate', [state.hostPlaybackRate]);
-    }
-    
-    // Play if host was playing
-    const shouldPlay = data.playerState !== undefined ? data.playerState === 1 : true;
-    if (shouldPlay) {
-        sendCommand('playVideo');
-        state.isPlayerPlaying = true;
-    }
-    
-    DOM.viewerSyncBadge.textContent = '✅ All synced!';
-    DOM.viewerSyncBadge.className = 'viewer-sync-badge synced';
-    
-    setTimeout(() => {
-        DOM.viewerSyncBadge.style.display = 'none';
-        state.syncInProgress = false;
-    }, CONFIG.SYNC_BADGE_DISPLAY_TIME);
-}
-
-// ============================================================
-// SOCKET HANDLERS
-// ============================================================
-function setupSocketHandlers() {
-    socket.on('connect', function() {
-        DOM.roleBadge.textContent = 'Connected';
-        DOM.roleBadge.className = 'badge badge-viewer';
-    });
-
-    socket.on('client_count', function(data) {
-        DOM.clientCountBadge.textContent = `👥 ${data.count} connected`;
-    });
-
-    socket.on('host_assigned', function(data) {
-        state.isHost = true;
-        DOM.roleBadge.textContent = '⭐ Host';
-        DOM.roleBadge.className = 'badge badge-host';
-        DOM.becomeHostBtn.style.display = 'none';
-        DOM.releaseHostBtn.style.display = 'inline-block';
-        DOM.urlInput.disabled = false;
-        DOM.sendUrlBtn.disabled = false;
-        DOM.hostControlsPanel.style.display = 'block';
-        updateHostControls();
-    });
-
-    socket.on('new_host', function(data) {
-        if (!state.isHost) {
-            DOM.roleBadge.textContent = 'Viewer';
-            DOM.roleBadge.className = 'badge badge-viewer';
-        }
-    });
-
-    socket.on('host_disconnected', function() {
-        if (state.isHost) {
-            state.isHost = false;
-            DOM.roleBadge.textContent = 'Disconnected';
-            DOM.roleBadge.className = 'badge badge-viewer';
-            DOM.becomeHostBtn.style.display = 'inline-block';
-            DOM.releaseHostBtn.style.display = 'none';
-            DOM.urlInput.disabled = true;
-            DOM.sendUrlBtn.disabled = true;
-            DOM.hostControlsPanel.style.display = 'none';
-        }
-    });
-
-    socket.on('url_update', function(data) {
-        if (!state.isHost) {
-            processUrl(data.url);
-        }
-    });
-
-    socket.on('yt_command', function(data) {
-        if (state.isHost) return;
-        if (data.func === 'playVideo') {
-            state.isPlayerPlaying = true;
-        } else if (data.func === 'pauseVideo') {
-            state.isPlayerPlaying = false;
-        }
-        sendCommand(data.func, data.args);
-    });
-
-    socket.on('force_sync', handleForceSync);
-    socket.on('play_all', handlePlayAll);
-
-    socket.on('yt_sync', function(data) {
-        // Store host time data for drift calculation
-        if (!state.isHost) {
-            state.hostCurrentTime = data.currentTime || 0;
-            state.hostPlaybackRate = data.playbackRate || 1;
-            state.hostPlayerState = data.playerState !== undefined ? data.playerState : 1;
-            state.lastHostTimeUpdate = Date.now();
-        }
-    });
-
-    socket.on('mute_all', function(data) {
-        if (state.isHost) return;
-        if (!state.isYouTubeVideo || !state.currentVideoId) return;
-        const vol = data.muted ? 0 : (data.volume || 100);
-        sendCommand('setVolume', [vol]);
-    });
-}
-
-// ============================================================
-// YOUTUBE MESSAGE HANDLER
-// ============================================================
-function setupYouTubeMessageHandler() {
-    window.addEventListener('message', function(event) {
-        if (!event.data || typeof event.data !== 'string') return;
-        
-        try {
-            const data = JSON.parse(event.data);
-            
-            if (data.event === 'onReady') {
-                state.playerReady = true;
-                if (state.isYouTubeVideo && state.currentVideoId) {
-                    sendCommand('getDuration');
-                    sendCommand('getVolume');
-                }
-            }
-            
-            if (data.event === 'onStateChange') {
-                state.playerState = data.info;
-                if (data.info === 1) state.isPlayerPlaying = true;
-                else if (data.info === 2) state.isPlayerPlaying = false;
-                // state 3 = buffering — we ignore this for sync purposes
-            }
-            
-            if (data.event === 'onVolumeChange') {
-                const vol = data.info.volume || 100;
-                state.currentVolume = vol;
-                DOM.volumeSlider.value = vol;
-                DOM.volumeDisplay.textContent = vol + '%';
-            }
-            
-            if (data.event === 'infoDelivery' && data.info && data.info.currentTime !== undefined) {
-                state.currentTime = data.info.currentTime;
-                state.videoDuration = data.info.duration || state.videoDuration;
-                
-                if (state.isHost && !state.isSeeking) {
-                    // Update seekbar
-                    DOM.seekbar.value = state.videoDuration > 0 ? 
-                        (state.currentTime / state.videoDuration) * 100 : 0;
-                    DOM.currentTimeDisplay.textContent = formatTime(state.currentTime);
-                    DOM.durationDisplay.textContent = formatTime(state.videoDuration);
-                    
-                    // Store for sync
-                    state.hostCurrentTime = state.currentTime;
-                    state.hostPlaybackRate = data.info.playbackRate || 1;
-                    state.hostPlayerState = state.playerState;
-                    
-                    // Broadcast to server
-                    socket.emit('yt_sync', {
-                        currentTime: state.currentTime,
-                        playbackRate: state.hostPlaybackRate,
-                        playerState: state.playerState
-                    });
-                }
-            }
-            
-        } catch (e) {
-            // Ignore non-JSON messages
-        }
-    });
-}
-
-// ============================================================
-// HOST CONTROLS
-// ============================================================
-function setupHostControls() {
-    DOM.playBtn.addEventListener('click', function() {
-        sendCommand('playVideo');
-        state.isPlayerPlaying = true;
-        socket.emit('yt_command', { func: 'playVideo', args: '' });
-    });
-
-    DOM.pauseBtn.addEventListener('click', function() {
-        sendCommand('pauseVideo');
-        state.isPlayerPlaying = false;
-        socket.emit('yt_command', { func: 'pauseVideo', args: '' });
-    });
-
-    DOM.seekBackBtn.addEventListener('click', function() {
-        const newTime = Math.max(0, state.currentTime - 15);
-        sendCommand('seekTo', [newTime, true]);
-        socket.emit('yt_command', { func: 'seekTo', args: [newTime, true] });
-    });
-
-    DOM.seekFwdBtn.addEventListener('click', function() {
-        const newTime = Math.min(state.videoDuration, state.currentTime + 15);
-        sendCommand('seekTo', [newTime, true]);
-        socket.emit('yt_command', { func: 'seekTo', args: [newTime, true] });
-    });
-
-    DOM.seekbar.addEventListener('input', function() {
-        if (!state.videoDuration) return;
-        state.isSeeking = true;
-        const seekTime = (DOM.seekbar.value / 100) * state.videoDuration;
-        DOM.currentTimeDisplay.textContent = formatTime(seekTime);
-    });
-
-    DOM.seekbar.addEventListener('change', function() {
-        if (!state.videoDuration) return;
-        const seekTime = (DOM.seekbar.value / 100) * state.videoDuration;
-        sendCommand('seekTo', [seekTime, true]);
-        socket.emit('yt_command', { func: 'seekTo', args: [seekTime, true] });
-        setTimeout(() => { state.isSeeking = false; }, 200);
-    });
-
-    DOM.volumeSlider.addEventListener('input', function() {
-        const vol = parseInt(DOM.volumeSlider.value);
-        state.currentVolume = vol;
-        DOM.volumeDisplay.textContent = vol + '%';
-        sendCommand('setVolume', [vol]);
-        socket.emit('yt_command', { func: 'setVolume', args: [vol] });
-    });
-
-    DOM.muteBtn.addEventListener('click', function() {
-        state.isMuted = !state.isMuted;
-        DOM.muteBtn.textContent = state.isMuted ? '🔇 Unmute' : '🔊 Mute';
-        if (state.isMuted) {
-            sendCommand('mute');
+        if (isHost) {
+            document.getElementById('ytControls').classList.add('visible');
+            startSeekBarUpdater();
+            startSyncBroadcaster();
         } else {
-            sendCommand('unMute');
-            sendCommand('setVolume', [state.currentVolume]);
+            startSyncReceiver();
         }
-        socket.emit('mute_all', { 
-            muted: state.isMuted, 
-            volume: state.currentVolume 
-        });
-    });
-
-    DOM.fullscreenBtn.addEventListener('click', function() {
-        const wrapper = document.getElementById('playerWrapper');
-        if (wrapper.requestFullscreen) {
-            wrapper.requestFullscreen();
-        } else if (wrapper.webkitRequestFullscreen) {
-            wrapper.webkitRequestFullscreen();
-        } else if (wrapper.msRequestFullscreen) {
-            wrapper.msRequestFullscreen();
-        }
-    });
-
-    // Force sync button removed from host controls
+    } else {
+        container.style.display = 'block';
+        initYTPlayer(videoId);
+        document.getElementById('statusText').textContent = '▶ YouTube video loading...';
+    }
 }
 
-// ============================================================
-// GENERAL UI
-// ============================================================
-function setupGeneralUI() {
-    DOM.becomeHostBtn.addEventListener('click', function() {
-        socket.emit('become_host');
-    });
-
-    DOM.releaseHostBtn.addEventListener('click', function() {
-        state.isHost = false;
-        DOM.roleBadge.textContent = 'Viewer';
-        DOM.roleBadge.className = 'badge badge-viewer';
-        DOM.becomeHostBtn.style.display = 'inline-block';
-        DOM.releaseHostBtn.style.display = 'none';
-        DOM.urlInput.disabled = true;
-        DOM.sendUrlBtn.disabled = true;
-        DOM.hostControlsPanel.style.display = 'none';
-        socket.emit('release_host');
-    });
-
-    DOM.sendUrlBtn.addEventListener('click', function() {
-        const url = DOM.urlInput.value.trim();
-        if (!url) return;
-        processUrl(url);
-        socket.emit('url_update', { url: url });
-        DOM.urlInput.value = '';
-    });
-
-    DOM.urlInput.addEventListener('keypress', function(e) {
-        if (e.key === 'Enter') {
-            DOM.sendUrlBtn.click();
-        }
-    });
+// ========================
+// YouTube Host Controls
+// ========================
+function ytPlay() {
+    if (!ytPlayer) return;
+    ytPlayer.playVideo();
+    socket.emit('yt_command', { cmd: 'play' });
 }
 
-// ============================================================
-// INTERVALS
-// ============================================================
-function setupIntervals() {
-    // Host: broadcast position for sync (every 2 seconds)
-    setInterval(function() {
-        if (state.isHost && state.isYouTubeVideo && state.playerReady) {
-            sendCommand('getCurrentTime');
-            sendCommand('getPlaybackRate');
-        }
-    }, CONFIG.SYNC_INTERVAL);
-    
-    // Viewer: check drift and auto-correct (every 3 seconds)
-    setInterval(checkDriftAndCorrect, CONFIG.AUTO_SYNC_CHECK_INTERVAL);
+function ytPause() {
+    if (!ytPlayer) return;
+    ytPlayer.pauseVideo();
+    socket.emit('yt_command', { cmd: 'pause' });
 }
 
-// ============================================================
-// INIT
-// ============================================================
+function ytSeek(seconds) {
+    if (!ytPlayer) return;
+    const current = ytPlayer.getCurrentTime();
+    const newTime = Math.max(0, current + seconds);
+    ytPlayer.seekTo(newTime, true);
+    socket.emit('yt_command', { cmd: 'seek', value: newTime });
+}
+
+function ytSeekTo(value) {
+    if (!ytPlayer || isSeeking) return;
+    isSeeking = true;
+    const duration = ytPlayer.getDuration();
+    const newTime = (value / 100) * duration;
+    ytPlayer.seekTo(newTime, true);
+    socket.emit('yt_command', { cmd: 'seek', value: newTime });
+    setTimeout(() => { isSeeking = false; }, 200);
+}
+
+function ytSetVolume(value) {
+    if (!ytPlayer) return;
+    const vol = parseInt(value);
+    ytPlayer.setVolume(vol);
+    document.getElementById('ytVolDisplay').textContent = vol;
+    socket.emit('yt_command', { cmd: 'set_volume', value: vol });
+}
+
+function ytToggleMute() {
+    if (!ytPlayer) return;
+    if (ytPlayer.isMuted()) {
+        ytPlayer.unMute();
+        socket.emit('yt_command', { cmd: 'unmute' });
+    } else {
+        ytPlayer.mute();
+        socket.emit('yt_command', { cmd: 'mute' });
+    }
+}
+
+// ========================
+// Seek Bar & UI Helpers
+// ========================
+function startSeekBarUpdater() {
+    if (seekBarInterval) clearInterval(seekBarInterval);
+    seekBarInterval = setInterval(() => {
+        if (!ytPlayer || !isYouTubeActive) {
+            clearInterval(seekBarInterval);
+            seekBarInterval = null;
+            return;
+        }
+        try {
+            const current = ytPlayer.getCurrentTime();
+            const duration = ytPlayer.getDuration();
+            if (duration > 0) {
+                const pct = (current / duration) * 100;
+                document.getElementById('ytSeekBar').value = pct;
+            }
+            document.getElementById('ytTimeDisplay').textContent =
+                formatTime(current) + ' / ' + formatTime(duration);
+        } catch (e) {}
+    }, 500);
+}
+
+function formatTime(seconds) {
+    if (!seconds || isNaN(seconds)) return '0:00';
+    const m = Math.floor(seconds / 60);
+    const s = Math.floor(seconds % 60);
+    return m + ':' + (s < 10 ? '0' : '') + s;
+}
+
+function updateHostDisplay(hostSid) {
+    const display = document.getElementById('currentHostDisplay');
+    if (hostSid) {
+        display.textContent = hostSid.substring(0, 8) + '...';
+        display.style.color = '#00d2ff';
+    } else {
+        display.textContent = 'None';
+        display.style.color = '#888';
+    }
+}
+
+function renderClients(clients) {
+    const container = document.getElementById('clientsContainer');
+    if (!clients || clients.length === 0) {
+        container.innerHTML = '<span class="no-clients">No other clients connected</span>';
+        return;
+    }
+    let html = '';
+    clients.forEach(c => {
+        if (c.sid !== mySid) {
+            const shortSid = c.sid.substring(0, 8) + '...';
+            html += `<div class="client-item"><span class="dot"></span> ${c.hostname || 'Unknown'} (${c.ip || '?'}) <span style="color:#555;font-size:0.75rem;">[${shortSid}]</span></div>`;
+        }
+    });
+    if (!html) html = '<span class="no-clients">No other clients connected</span>';
+    container.innerHTML = html;
+}
+
+let toastTimeout;
+function showToast(message) {
+    const el = document.getElementById('toast');
+    el.textContent = message;
+    el.classList.add('show');
+    clearTimeout(toastTimeout);
+    toastTimeout = setTimeout(() => el.classList.remove('show'), 2500);
+}
+
+// ========================
+// Initialize
+// ========================
 document.addEventListener('DOMContentLoaded', function() {
-    // DOM refs
-    DOM.player = document.getElementById('player');
-    DOM.becomeHostBtn = document.getElementById('becomeHostBtn');
-    DOM.releaseHostBtn = document.getElementById('releaseHostBtn');
-    DOM.roleBadge = document.getElementById('roleBadge');
-    DOM.clientCountBadge = document.getElementById('clientCountBadge');
-    DOM.urlInput = document.getElementById('urlInput');
-    DOM.sendUrlBtn = document.getElementById('sendUrlBtn');
-    DOM.hostControlsPanel = document.getElementById('hostControlsPanel');
-    DOM.ytControls = document.getElementById('ytControls');
-    DOM.noYtControls = document.getElementById('noYtControls');
-    DOM.noEmbedMessage = document.getElementById('noEmbedMessage');
-    DOM.directLinkBtn = document.getElementById('directLinkBtn');
-    DOM.fallbackLink = document.getElementById('fallbackLink');
-    DOM.fallbackUrl = document.getElementById('fallbackUrl');
-    DOM.viewerSyncBadge = document.getElementById('viewerSyncBadge');
-    DOM.clientsList = document.getElementById('clientsList');
-    DOM.urlHistory = document.getElementById('urlHistory');
-    DOM.seekbar = document.getElementById('seekbar');
-    DOM.currentTimeDisplay = document.getElementById('currentTimeDisplay');
-    DOM.durationDisplay = document.getElementById('durationDisplay');
-    DOM.volumeSlider = document.getElementById('volumeSlider');
-    DOM.volumeDisplay = document.getElementById('volumeDisplay');
-    DOM.playBtn = document.getElementById('playBtn');
-    DOM.pauseBtn = document.getElementById('pauseBtn');
-    DOM.seekBackBtn = document.getElementById('seekBackBtn');
-    DOM.seekFwdBtn = document.getElementById('seekFwdBtn');
-    DOM.muteBtn = document.getElementById('muteBtn');
-    DOM.fullscreenBtn = document.getElementById('fullscreenBtn');
-    // Force sync button DOM ref removed
-    
-    // Init systems
-    setupSocketHandlers();
-    setupYouTubeMessageHandler();
-    setupHostControls();
-    setupGeneralUI();
-    setupIntervals();
-    
-    renderUrlHistory();
-    
-    console.log('LAN URL Controller initialized');
-    console.log('Config:', CONFIG);
+    initSocket();
+
+    document.getElementById('urlInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') sendUrl();
+    });
 });
